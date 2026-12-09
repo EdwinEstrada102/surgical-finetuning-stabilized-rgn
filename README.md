@@ -1,4 +1,4 @@
-# Surgical Fine-Tuning Improves Adaptation to Distribution Shifts
+# Stabilizing Relative Gradient Norm Learning Rates for Surgical Fine-Tuning under Frost Corruption
 
 This repo provides starter code for the Stabilized RGN solution for the following paper published at ICLR 2023: 
 > [Surgical Fine-Tuning Improves Adaptation to Distribution Shifts](https://openreview.net/pdf?id=APuPRxjHvZ).
