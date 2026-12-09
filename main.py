@@ -20,6 +20,7 @@ from robustbench.utils import load_model
 import wandb
 import pandas as pd
 from PIL import Image
+from omegaconf import OmegaConf
 
 import utils
 from dataset import get_loaders
@@ -41,13 +42,13 @@ def test(model, loader, criterion, cfg):
     total_loss = total_loss.detach().item()
     return acc, total_loss
 
-def get_lr_weights(model, loader, cfg):
+def get_lr_weights(model, loader, cfg, n_batches=5):
     layer_names = [
         n for n, _ in model.named_parameters() if "bn" not in n
     ] 
     metrics = defaultdict(list)
     average_metrics = defaultdict(float)
-    partial_loader = itertools.islice(loader, 5)
+    partial_loader = itertools.islice(loader, n_batches)
     xent_grads, entropy_grads = [], []
     for x, y in partial_loader:
         x, y = x.cuda(), y.cuda()
@@ -69,7 +70,8 @@ def get_lr_weights(model, loader, cfg):
                 tmp = (grad*grad) / (torch.var(grad, dim=0, keepdim=True)+1e-8)
                 _metrics[name] = tmp.mean().item()
             else:
-                _metrics[name] = torch.norm(grad).item() / torch.norm(param).item()
+                # small eps guards against zero-norm tensors (e.g. zero-init biases)
+                _metrics[name] = torch.norm(grad).item() / (torch.norm(param).item() + 1e-12)
 
         return _metrics
 
@@ -80,6 +82,40 @@ def get_lr_weights(model, loader, cfg):
     for k, v in metrics.items():
         average_metrics[k] = np.array(v).mean(0)
     return average_metrics
+
+def stabilize_rgn_weights(raw_rgn, ema_state, beta, percentile, floor):
+    """Turn raw per-tensor RGN values into stabilized lr multipliers in [floor, 1].
+
+    1. EMA across epochs: smooths epoch-to-epoch noise in the RGN estimate.
+    2. Percentile normalization: divide by the `percentile`-th RGN value instead of
+       the max, so one outlier tensor can't shrink every other tensor's lr to ~0.
+    3. Clip to [floor, 1].
+    Returns (weights, new_ema_state).
+    """
+    if ema_state is None:
+        ema_state = dict(raw_rgn)
+    else:
+        ema_state = {k: beta * ema_state[k] + (1 - beta) * v for k, v in raw_rgn.items()}
+    vals = np.array(list(ema_state.values()))
+    scale = np.percentile(vals, percentile) + 1e-12
+    weights = {k: float(np.clip(v / scale, floor, 1.0)) for k, v in ema_state.items()}
+    return weights, ema_state
+
+
+def log_tensor_weights(weight_log, weights, cfg, corruption_type, tune_option, lr, wd, epoch):
+    for tensor_name, w in weights.items():
+        weight_log.append({
+            "auto_tune": cfg.args.auto_tune,
+            "corruption_type": corruption_type,
+            "tune_option": tune_option,
+            "seed": cfg.args.seed,
+            "lr": lr,
+            "wd": wd,
+            "epoch": epoch,
+            "tensor": tensor_name,
+            "weight": float(w),
+        })
+
 
 def train(model, loader, criterion, opt, cfg, orig_model=None):
     all_train_corrects = []
@@ -105,6 +141,12 @@ def train(model, loader, criterion, opt, cfg, orig_model=None):
 
 @hydra.main(config_path="config", config_name="config")
 def main(cfg):
+    weight_log = []
+    # Stabilized-RGN knobs; override with e.g. `+args.srgn_beta=0.5` on the command line
+    srgn_beta = OmegaConf.select(cfg, "args.srgn_beta", default=0.7)          # EMA momentum
+    srgn_percentile = OmegaConf.select(cfg, "args.srgn_percentile", default=90.0)  # normalizer
+    srgn_floor = OmegaConf.select(cfg, "args.srgn_floor", default=0.0)        # min lr multiplier
+    srgn_batches = OmegaConf.select(cfg, "args.srgn_batches", default=10)     # batches per estimate
     cfg.args.log_dir = pathlib.Path.cwd()
     cfg.args.log_dir = os.path.join(
         cfg.args.log_dir, "results", cfg.data.dataset_name, date.today().strftime("%Y.%m.%d"), cfg.args.auto_tune
@@ -131,6 +173,7 @@ def main(cfg):
             utils.setup_wandb(cfg)
         utils.set_seed_everywhere(cfg.args.seed)
         loaders = get_loaders(cfg, corruption_type, cfg.data.severity)
+        print(type(loaders))
 
         for tune_option in tune_options:
             tune_metrics = defaultdict(list)
@@ -211,6 +254,9 @@ def main(cfg):
                 criterion = F.cross_entropy
                 layer_weights = [0 for layer, _ in model.named_parameters() if 'bn' not in layer]
                 layer_names = [layer for layer, _ in model.named_parameters() if 'bn' not in layer]
+                # stabilized-RGN state, reset for every (lr, wd) run
+                srgn_ema = None
+                srgn_group_names = None
                 for epoch in range(1, cfg.args.epochs + 1):
                     if cfg.args.train_mode == "train":
                         model.train()
@@ -220,6 +266,8 @@ def main(cfg):
                             max_weight = max(weights.values())
                             for k, v in weights.items(): 
                                 weights[k] = v / max_weight
+                            log_tensor_weights(weight_log, weights, cfg, corruption_type,
+                                               tune_option, lr, wd, epoch)
                             layer_weights = [sum(x) for x in zip(layer_weights, weights.values())]
                             tune_metrics['layer_weights'] = layer_weights
                             params = defaultdict()
@@ -230,6 +278,29 @@ def main(cfg):
                             for param, weight in weights.items():
                                 params_weights.append({"params": params[param], "lr": weight*lr})
                             opt = optim.Adam(params_weights, lr=lr, weight_decay=wd)
+                        elif cfg.args.auto_tune == 'stabilized_rgn':
+                            raw = get_lr_weights(model, loaders["train"], cfg, n_batches=srgn_batches)
+                            weights, srgn_ema = stabilize_rgn_weights(
+                                raw, srgn_ema, srgn_beta, srgn_percentile, srgn_floor
+                            )
+                            log_tensor_weights(weight_log, weights, cfg, corruption_type,
+                                               tune_option, lr, wd, epoch)
+                            layer_weights = [sum(x) for x in zip(layer_weights, weights.values())]
+                            tune_metrics['layer_weights'] = layer_weights
+                            if srgn_group_names is None:
+                                # Build the optimizer once so Adam's moment estimates
+                                # persist across epochs (plain RGN rebuilds it every epoch).
+                                params = {n: p for n, p in model.named_parameters() if "bn" not in n}
+                                srgn_group_names = list(weights.keys())
+                                params_weights = [
+                                    {"params": params[n], "lr": weights[n] * lr}
+                                    for n in srgn_group_names
+                                ]
+                                opt = optim.Adam(params_weights, lr=lr, weight_decay=wd)
+                            else:
+                                # Only update the per-tensor learning rates in place.
+                                for group, n in zip(opt.param_groups, srgn_group_names):
+                                    group["lr"] = weights[n] * lr
                         elif cfg.args.auto_tune == 'eb-criterion':
                             # Go by individual layers
                             weights = get_lr_weights(model, loaders["train"], cfg)
@@ -292,6 +363,8 @@ def main(cfg):
             best_run_idx = np.argmax(np.array(tune_metrics["acc_val"]))
             best_testacc = tune_metrics["acc_te"][best_run_idx]
             best_lr_wd = best_run_idx // (cfg.args.epochs)
+            best_lr = tune_metrics["lr_tested"][best_lr_wd]
+            best_wd = tune_metrics["wd_tested"][best_lr_wd]
 
             print(
                 f"Best epoch: {best_run_idx % (cfg.args.epochs)}, Test Acc: {best_testacc}"
@@ -324,7 +397,18 @@ def main(cfg):
                     recorded = True
                 except:
                     time.sleep(5)
+    # Per-tensor weight log (written for both RGN and stabilized_rgn)
+    if weight_log:
+        csv_path = f"{cfg.args.log_dir}/tensor_weights_{cfg.args.auto_tune}_seed{cfg.args.seed}.csv"
+        df = pd.DataFrame(weight_log)
+        df.to_csv(csv_path, index=False)
+        print(f"Saved tensor weights to {csv_path}")
 
+        # Note: best_lr/best_wd are from the last corruption in the loop
+        best = df[(df.lr == best_lr) & (df.wd == best_wd)]
+        acc = best.groupby("tensor", sort=False)["weight"].sum().sort_values(ascending=False)
+        print(f"[{cfg.args.auto_tune}] top tensors by accumulated weight:")
+        print(acc.head(10))
 
 if __name__ == "__main__":
     main()
