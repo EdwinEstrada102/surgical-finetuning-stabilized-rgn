@@ -13,7 +13,7 @@ Create an environment with the following command:
 conda env create -f conda_env.yml
 ```
 
-Before running the following, download the data ([CIFAR-10C](https://zenodo.org/record/2535967) and update the paths in the configs accordingly.
+Before running the following, download the data ([CIFAR-10C](https://zenodo.org/record/2535967)) and update the paths in the configs accordingly.
 
 ## Running Auto-RGN on Windows
 ```
